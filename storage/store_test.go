@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,50 @@ import (
 	"go.podman.io/storage/pkg/lockfile"
 	"go.podman.io/storage/pkg/reexec"
 )
+
+func TestMain(m *testing.M) {
+	if reexec.Init() {
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func init() {
+	reexec.Register("storageTestHoldLocks", holdLocksMain)
+}
+
+// holdLocksMain is a child process which locks the lock files in its arguments, closes stdout to indicate that it
+// holds them, and unlocks them when stdin gets closed.
+func holdLocksMain() {
+	for _, path := range os.Args[1:] {
+		lock, err := lockfile.GetLockFile(path)
+		if err != nil {
+			panic(err)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	os.Stdout.Close()
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		panic(err)
+	}
+}
+
+// holdLocks makes another process hold the lock files at paths until the returned function is called.
+func holdLocks(t *testing.T, paths ...string) func() {
+	cmd := reexec.Command(append([]string{"storageTestHoldLocks"}, paths...)...)
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	_, err = io.ReadAll(stdout)
+	require.NoError(t, err)
+	return func() {
+		require.NoError(t, stdin.Close())
+		require.NoError(t, cmd.Wait())
+	}
+}
 
 func newTestStore(t *testing.T, testOptions StoreOptions) Store {
 	wd := t.TempDir()
@@ -632,65 +677,83 @@ func TestStoreDelete(t *testing.T) {
 	store.Free()
 }
 
-// TestShutdownWithoutForceDoesNotWait checks that Shutdown(false) never waits for the store's locks, and still reports
-// mounted layers while they are held.
+// TestShutdownWithoutForceDoesNotWait checks that Shutdown(false) does not wait while another process holds the store's
+// locks, still reports mounted layers then, and cleans up only when the locks are free.
 func TestShutdownWithoutForceDoesNotWait(t *testing.T) {
-	reexec.Init()
-
 	store := newTestStore(t, StoreOptions{})
 	t.Cleanup(func() { _, _ = store.Shutdown(true) })
 	layer, err := store.CreateLayer("", "", nil, "", false, nil)
 	require.NoError(t, err)
 
-	lockPath := func(elem ...string) *lockfile.LockFile {
-		lock, err := lockfile.GetLockFile(filepath.Join(elem...))
-		require.NoError(t, err)
-		return lock
-	}
 	layersDir := store.GraphDriverName() + "-layers"
+	graphLockPath := filepath.Join(store.GraphRoot(), "storage.lock")
 	// Saving a layer holds the layer store's lock and the mount lock; mounting holds graphLock while it waits for them.
-	saving := []*lockfile.LockFile{
-		lockPath(store.GraphRoot(), layersDir, "layers.lock"),
-		lockPath(store.RunRoot(), layersDir, "mountpoints.lock"),
+	saving := []string{
+		filepath.Join(store.GraphRoot(), layersDir, "layers.lock"),
+		filepath.Join(store.RunRoot(), layersDir, "mountpoints.lock"),
 	}
-	mounting := []*lockfile.LockFile{lockPath(store.GraphRoot(), "storage.lock")}
+	mounting := []string{graphLockPath}
+	graphLock, err := lockfile.GetLockFile(graphLockPath)
+	require.NoError(t, err)
 
-	shutdownHolding := func(locks []*lockfile.LockFile) ([]string, error) {
-		for _, lock := range locks {
-			lock.Lock()
-			defer lock.Unlock()
+	// shutdown runs Shutdown(false) while another process holds locks, and reports whether it cleaned up, which
+	// Shutdown records as a write to graphLock.
+	shutdown := func(locks ...string) (mounted []string, cleanedUp bool, err error) {
+		graphLock.RLock()
+		before, err := graphLock.GetLastWrite()
+		graphLock.Unlock()
+		require.NoError(t, err)
+		release := func() {}
+		if len(locks) > 0 {
+			release = holdLocks(t, locks...)
 		}
-		type result struct {
-			mounted []string
-			err     error
-		}
-		done := make(chan result, 1)
+		done := make(chan struct{})
 		go func() {
-			mounted, err := store.Shutdown(false)
-			done <- result{mounted, err}
+			defer close(done)
+			mounted, err = store.Shutdown(false)
 		}()
 		select {
-		case r := <-done:
-			return r.mounted, r.err
+		case <-done:
 		case <-time.After(10 * time.Second):
+			release()
 			t.Fatal("Shutdown(false) waited for a lock")
-			return nil, nil
 		}
+		release()
+		graphLock.RLock()
+		defer graphLock.Unlock()
+		_, cleanedUp, err2 := graphLock.ModifiedSince(before)
+		require.NoError(t, err2)
+		return mounted, cleanedUp, err
 	}
 
 	_, err = store.Mount(layer.ID, "")
 	require.NoError(t, err)
-	for _, locks := range [][]*lockfile.LockFile{saving, mounting, nil} {
-		mounted, err := shutdownHolding(locks)
+	for _, locks := range [][]string{saving, mounting, nil} {
+		mounted, cleanedUp, err := shutdown(locks...)
 		require.ErrorIs(t, err, ErrLayerUsedByContainer)
 		require.Equal(t, []string{layer.ID}, mounted)
+		require.False(t, cleanedUp)
 	}
 
 	_, err = store.Unmount(layer.ID, false)
 	require.NoError(t, err)
-	for _, locks := range [][]*lockfile.LockFile{saving, mounting, nil} {
-		mounted, err := shutdownHolding(locks)
+	for _, locks := range [][]string{saving, mounting} {
+		mounted, cleanedUp, err := shutdown(locks...)
 		require.NoError(t, err)
 		require.Empty(t, mounted)
+		require.False(t, cleanedUp)
 	}
+	mounted, cleanedUp, err := shutdown()
+	require.NoError(t, err)
+	require.Empty(t, mounted)
+	require.True(t, cleanedUp)
+
+	// A mount record of a layer the store does not have, as another store sharing the run directory leaves, is ignored.
+	records, err := json.Marshal([]layerMountPoint{{ID: "not-a-layer-of-this-store", MountPoint: "/elsewhere", MountCount: 1}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(store.RunRoot(), layersDir, "mountpoints.json"), records, 0o600))
+	mounted, cleanedUp, err = shutdown()
+	require.NoError(t, err)
+	require.Empty(t, mounted)
+	require.True(t, cleanedUp)
 }

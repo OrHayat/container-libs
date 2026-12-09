@@ -903,7 +903,35 @@ func (r *layerStore) GarbageCollect() error {
 }
 
 func (r *layerStore) mountspath() string {
-	return filepath.Join(r.rundir, "mountpoints.json")
+	return mountsPath(r.rundir)
+}
+
+// mountsPath returns the path of the mount records of the layer store whose run directory is rundir.
+func mountsPath(rundir string) string {
+	return filepath.Join(rundir, "mountpoints.json")
+}
+
+// primaryLayersLockPath returns the path of the lock that the layer store in layerdir takes first. Holding it as a
+// writer excludes every other user of the store, also when the store has a second lock in the image store.
+func primaryLayersLockPath(layerdir string) string {
+	return filepath.Join(layerdir, "layers.lock")
+}
+
+// layerJSONPaths returns the paths of the layer records of the layer store in these directories, as its jsonPath.
+func layerJSONPaths(rundir, layerdir, imagedir string, transient bool) [numLayerLocationIndex]string {
+	volatileDir := layerdir
+	if transient {
+		volatileDir = rundir
+	}
+	layersImageDir := ""
+	if imagedir != "" {
+		layersImageDir = filepath.Join(imagedir, "layers.json")
+	}
+	return [numLayerLocationIndex]string{
+		filepath.Join(layerdir, "layers.json"),
+		layersImageDir,
+		filepath.Join(volatileDir, "volatile-layers.json"),
+	}
 }
 
 // load reloads the contents of the store from disk.
@@ -1145,30 +1173,58 @@ func (r *layerStore) loadMounts() error {
 	return nil
 }
 
-// readMountedLayers returns the IDs of the layers that mountpoints.json in rundir, the layer store's run directory,
-// lists as mounted. It takes no lock: the file is only ever replaced by a rename, so it is always complete, but it is
-// current only while the caller holds the layer store's lock.
-func readMountedLayers(rundir string) ([]string, error) {
+// readMountedLayers returns the IDs of the mounted layers of the layer store in these directories (as newLayerStore
+// takes them), without taking its locks and without loading it. Its files are only ever replaced by a rename, so each
+// read is complete, but the result is current only while the caller holds the store's lock. Like loadMounts, it
+// ignores mounts of layers that the store does not have.
+func readMountedLayers(rundir, layerdir, imagedir string, transient bool) ([]string, error) {
 	mounted := []string{}
-	data, err := os.ReadFile(filepath.Join(rundir, "mountpoints.json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return mounted, nil
-		}
+	mounts := []layerMountPoint{}
+	if err := readJSONFile(mountsPath(rundir), &mounts); err != nil {
 		return mounted, err
 	}
-	layerMounts := []layerMountPoint{}
-	if len(data) != 0 {
-		if err := json.Unmarshal(data, &layerMounts); err != nil {
-			return mounted, err
+	var known map[string]struct{}
+	for _, mount := range mounts {
+		if mount.MountPoint == "" || mount.MountCount == 0 {
+			continue
 		}
-	}
-	for _, mount := range layerMounts {
-		if mount.MountPoint != "" && mount.MountCount > 0 {
+		if known == nil {
+			known = make(map[string]struct{})
+			for _, path := range layerJSONPaths(rundir, layerdir, imagedir, transient) {
+				if path == "" {
+					continue
+				}
+				layers := []struct {
+					ID string `json:"id"`
+				}{}
+				if err := readJSONFile(path, &layers); err != nil {
+					return mounted, err
+				}
+				for _, layer := range layers {
+					known[layer.ID] = struct{}{}
+				}
+			}
+		}
+		if _, ok := known[mount.ID]; ok {
 			mounted = append(mounted, mount.ID)
 		}
 	}
 	return mounted, nil
+}
+
+// readJSONFile decodes the JSON in path into v. A missing or empty file leaves v unchanged.
+func readJSONFile(path string, v any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return json.Unmarshal(data, v)
 }
 
 // save saves the contents of the store to disk.
@@ -1323,7 +1379,7 @@ func (s *store) newLayerStore(rundir, layerdir, imagedir string, driver drivers.
 	// additionalimagestores), and that would look for the lockfile in the
 	// same directory
 	var lockFiles []*lockfile.LockFile
-	lockFile, err := lockfile.GetLockFile(filepath.Join(layerdir, "layers.lock"))
+	lockFile, err := lockfile.GetLockFile(primaryLayersLockPath(layerdir))
 	if err != nil {
 		return nil, err
 	}
@@ -1340,24 +1396,12 @@ func (s *store) newLayerStore(rundir, layerdir, imagedir string, driver drivers.
 	if err != nil {
 		return nil, err
 	}
-	volatileDir := layerdir
-	if transient {
-		volatileDir = rundir
-	}
-	layersImageDir := ""
-	if imagedir != "" {
-		layersImageDir = filepath.Join(imagedir, "layers.json")
-	}
 	rlstore := layerStore{
 		lockfile:       newMultipleLockFile(lockFiles...),
 		mountsLockfile: mountsLockfile,
 		rundir:         rundir,
-		jsonPath: [numLayerLocationIndex]string{
-			filepath.Join(layerdir, "layers.json"),
-			layersImageDir,
-			filepath.Join(volatileDir, "volatile-layers.json"),
-		},
-		layerdir: layerdir,
+		jsonPath:       layerJSONPaths(rundir, layerdir, imagedir, transient),
+		layerdir:       layerdir,
 
 		byid:    make(map[string]*Layer),
 		byname:  make(map[string]*Layer),

@@ -584,6 +584,9 @@ type Store interface {
 	// use) layers are unmounted beforehand.  If "force" is not true, then
 	// layers being in use is considered to be an error condition.  A list
 	// of still-mounted layers is returned along with possible errors.
+	// If "force" is not true, Shutdown does not wait for other users of the
+	// store: while one holds its locks, the resources are left for a later
+	// Shutdown to free.
 	Shutdown(force bool) (layers []string, err error)
 
 	// Version returns version information, in the form of key-value pairs, from
@@ -1199,18 +1202,12 @@ func (s *store) getLayerStoreLocked() (rwLayerStore, error) {
 	if s.layerStoreUseGetters != nil {
 		return s.layerStoreUseGetters, nil
 	}
-	driverPrefix := s.graphDriverName + "-"
-	rlpath := filepath.Join(s.runRoot, driverPrefix+"layers")
+	rlpath, glpath, ilpath := s.layerStoreDirs()
 	if err := os.MkdirAll(rlpath, 0o700); err != nil {
 		return nil, err
 	}
-	glpath := filepath.Join(s.graphRoot, driverPrefix+"layers")
 	if err := os.MkdirAll(glpath, 0o700); err != nil {
 		return nil, err
-	}
-	ilpath := ""
-	if s.imageStoreDir != "" {
-		ilpath = filepath.Join(s.imageStoreDir, driverPrefix+"layers")
 	}
 	rls, err := s.newLayerStore(rlpath, glpath, ilpath, s.graphDriver, s.transientStore)
 	if err != nil {
@@ -1218,6 +1215,18 @@ func (s *store) getLayerStoreLocked() (rwLayerStore, error) {
 	}
 	s.layerStoreUseGetters = rls
 	return s.layerStoreUseGetters, nil
+}
+
+// layerStoreDirs returns the run, layer and image store directories of the writeable layer store, as newLayerStore
+// takes them.
+func (s *store) layerStoreDirs() (rundir, layerdir, imagedir string) {
+	driverPrefix := s.graphDriverName + "-"
+	rundir = filepath.Join(s.runRoot, driverPrefix+"layers")
+	layerdir = filepath.Join(s.graphRoot, driverPrefix+"layers")
+	if s.imageStoreDir != "" {
+		imagedir = filepath.Join(s.imageStoreDir, driverPrefix+"layers")
+	}
+	return rundir, layerdir, imagedir
 }
 
 // getLayerStore obtains and returns a handle to the writeable layer store object
@@ -3978,11 +3987,11 @@ func (s *store) Shutdown(force bool) ([]string, error) {
 
 // shutdownWithoutForce is Shutdown(false). It never waits for a lock: a writer can hold the layer store's lock for a
 // long time (saving a new layer), and users of the store hold graphLock while they wait for it. It reports the
-// mounted layers from mountpoints.json, and cleans up the graph driver only if graphLock and the layer store's lock
-// are both free; if not, the store is in use, and a later Shutdown cleans up.
+// mounted layers from the layer store's files, and cleans up the graph driver only if graphLock and the layer store's
+// lock are both free; if not, the store is in use, and a later Shutdown cleans up.
 func (s *store) shutdownWithoutForce() ([]string, error) {
-	rundir := filepath.Join(s.runRoot, s.graphDriverName+"-layers")
-	mounted, err := readMountedLayers(rundir)
+	rundir, layerdir, imagedir := s.layerStoreDirs()
+	mounted, err := readMountedLayers(rundir, layerdir, imagedir, s.transientStore)
 	if err != nil {
 		return mounted, err
 	}
@@ -3990,29 +3999,29 @@ func (s *store) shutdownWithoutForce() ([]string, error) {
 		return mounted, fmt.Errorf("a layer is mounted: %w", ErrLayerUsedByContainer)
 	}
 
-	if s.graphLock.TryLock() != nil {
+	if err := s.graphLock.TryLock(); err != nil {
+		logrus.Debugf("Not cleaning up the graph driver, graphLock is not free: %v", err)
 		return mounted, nil
 	}
 	defer s.graphLock.Unlock()
 	if err := s.reloadGraphDriverLocked(); err != nil {
 		return mounted, err
 	}
-	layerdir := filepath.Join(s.graphRoot, s.graphDriverName+"-layers")
 	if err := os.MkdirAll(layerdir, 0o700); err != nil {
 		return mounted, err
 	}
-	// The layer store locks this file first, also when it has a second one in the image store.
-	layersLock, err := lockfile.GetLockFile(filepath.Join(layerdir, "layers.lock"))
+	layersLock, err := lockfile.GetLockFile(primaryLayersLockPath(layerdir))
 	if err != nil {
 		return mounted, err
 	}
-	if layersLock.TryLock() != nil {
+	if err := layersLock.TryLock(); err != nil {
+		logrus.Debugf("Not cleaning up the graph driver, the layer store's lock is not free: %v", err)
 		return mounted, nil
 	}
 	defer layersLock.Unlock()
 
-	// Mounting and unmounting need these locks, so the counts are current now.
-	mounted, err = readMountedLayers(rundir)
+	// Mounting and unmounting need these locks, so the records are current now.
+	mounted, err = readMountedLayers(rundir, layerdir, imagedir, s.transientStore)
 	if err != nil {
 		return mounted, err
 	}
