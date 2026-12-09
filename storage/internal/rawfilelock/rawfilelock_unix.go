@@ -3,6 +3,7 @@
 package rawfilelock
 
 import (
+	"errors"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -46,4 +47,9 @@ func unlockAndCloseHandle(fd fileHandle) {
 
 func closeHandle(fd fileHandle) {
 	unix.Close(int(fd))
+}
+
+// isLockBusy reports whether err from a nonblocking lockHandle means that another holder has the lock.
+func isLockBusy(err error) bool {
+	return errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES)
 }

@@ -3,6 +3,8 @@
 package rawfilelock
 
 import (
+	"errors"
+
 	"golang.org/x/sys/windows"
 )
 
@@ -45,4 +47,9 @@ func unlockAndCloseHandle(fd fileHandle) {
 
 func closeHandle(fd fileHandle) {
 	windows.Close(windows.Handle(fd))
+}
+
+// isLockBusy reports whether err from a nonblocking lockHandle means that another holder has the lock.
+func isLockBusy(err error) bool {
+	return errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }

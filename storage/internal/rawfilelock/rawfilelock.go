@@ -1,6 +1,8 @@
 package rawfilelock
 
 import (
+	"errors"
+	"fmt"
 	"os"
 )
 
@@ -34,9 +36,16 @@ func OpenLock(path string, readOnly bool) (FileHandle, error) {
 	return fd, &os.PathError{Op: "open", Path: path, Err: err}
 }
 
+// ErrLockBusy is returned, wrapped, by TryLockFile when another holder has the lock.
+var ErrLockBusy = errors.New("lock is held by another holder")
+
 // TryLockFile attempts to lock a file handle
 func TryLockFile(fd FileHandle, lockType LockType) error {
-	return lockHandle(fd, lockType, true)
+	err := lockHandle(fd, lockType, true)
+	if err != nil && isLockBusy(err) {
+		return fmt.Errorf("%w: %w", ErrLockBusy, err)
+	}
+	return err
 }
 
 // LockFile locks a file handle

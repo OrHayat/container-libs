@@ -46,6 +46,7 @@ func holdLocksMain() {
 // holdLocks makes another process hold the lock files at paths until the returned function is called.
 func holdLocks(t *testing.T, paths ...string) func() {
 	cmd := reexec.Command(append([]string{"storageTestHoldLocks"}, paths...)...)
+	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	stdout, err := cmd.StdoutPipe()

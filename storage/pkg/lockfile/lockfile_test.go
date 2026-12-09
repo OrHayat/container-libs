@@ -237,6 +237,39 @@ func TestTryWriteLockFile(t *testing.T) {
 	l.Unlock()
 }
 
+// TestTryLockBusy checks that TryLock reports ErrLockBusy when the lock is held in this process or another one, and
+// a different error when the lock cannot be tried.
+func TestTryLockBusy(t *testing.T) {
+	l := getTempLockfile(t)
+
+	l.Lock()
+	errChan := make(chan error)
+	go func() {
+		errChan <- l.TryLock()
+	}()
+	require.ErrorIs(t, <-errChan, ErrLockBusy)
+	l.Unlock()
+
+	cmd, wc, rc, err := subLock(l)
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, rc)
+	require.NoError(t, err)
+	require.ErrorIs(t, l.TryLock(), ErrLockBusy)
+	require.NoError(t, wc.Close())
+	require.NoError(t, cmd.Wait())
+
+	require.NoError(t, l.TryLock())
+	l.Unlock()
+
+	// A lock file replaced by a directory cannot be opened.
+	broken := getTempLockfile(t)
+	require.NoError(t, os.Remove(broken.name))
+	require.NoError(t, os.Mkdir(broken.name, 0o755))
+	err = broken.TryLock()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrLockBusy)
+}
+
 func TestTryReadLockFile(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

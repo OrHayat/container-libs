@@ -4000,7 +4000,10 @@ func (s *store) shutdownWithoutForce() ([]string, error) {
 	}
 
 	if err := s.graphLock.TryLock(); err != nil {
-		logrus.Debugf("Not cleaning up the graph driver, graphLock is not free: %v", err)
+		if !errors.Is(err, lockfile.ErrLockBusy) {
+			return mounted, fmt.Errorf("trying graphLock: %w", err)
+		}
+		logrus.Debugf("Not cleaning up the graph driver, graphLock is busy")
 		return mounted, nil
 	}
 	defer s.graphLock.Unlock()
@@ -4015,7 +4018,10 @@ func (s *store) shutdownWithoutForce() ([]string, error) {
 		return mounted, err
 	}
 	if err := layersLock.TryLock(); err != nil {
-		logrus.Debugf("Not cleaning up the graph driver, the layer store's lock is not free: %v", err)
+		if !errors.Is(err, lockfile.ErrLockBusy) {
+			return mounted, fmt.Errorf("trying the layer store's lock: %w", err)
+		}
+		logrus.Debugf("Not cleaning up the graph driver, the layer store's lock is busy")
 		return mounted, nil
 	}
 	defer layersLock.Unlock()

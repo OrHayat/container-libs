@@ -10,6 +10,10 @@ import (
 	"go.podman.io/storage/internal/rawfilelock"
 )
 
+// ErrLockBusy is returned, possibly wrapped, by TryLock and TryRLock when the lock is held, in this process or in
+// another one. Any other error from them means that the lock could not be tried.
+var ErrLockBusy = rawfilelock.ErrLockBusy
+
 // A Locker represents a file lock where the file is used to cache an
 // identifier of the last party that made changes to whatever's being protected
 // by the lock.
@@ -418,11 +422,11 @@ func (l *LockFile) tryLock(lType rawfilelock.LockType) error {
 		rwMutexUnlocker = l.rwMutex.Unlock
 	}
 	if !success {
-		return fmt.Errorf("resource temporarily unavailable")
+		return ErrLockBusy
 	}
 	if !l.stateMutex.TryLock() {
 		rwMutexUnlocker()
-		return fmt.Errorf("resource temporarily unavailable")
+		return ErrLockBusy
 	}
 	defer l.stateMutex.Unlock()
 	if l.counter == 0 {
