@@ -1126,13 +1126,16 @@ func (s *store) GetDigestLock(d digest.Digest) (Locker, error) {
 // If this succeeds, the caller MUST call stopUsingGraphDriver().
 func (s *store) startUsingGraphDriver() error {
 	s.graphLock.Lock()
-	succeeded := false
-	defer func() {
-		if !succeeded {
-			s.graphLock.Unlock()
-		}
-	}()
+	if err := s.reloadGraphDriverLocked(); err != nil {
+		s.graphLock.Unlock()
+		return err
+	}
+	return nil
+}
 
+// reloadGraphDriverLocked ensures that s.graphDriver is fresh.
+// The caller must hold s.graphLock.
+func (s *store) reloadGraphDriverLocked() error {
 	lastWrite, modified, err := s.graphLock.ModifiedSince(s.graphLockLastWrite)
 	if err != nil {
 		return err
@@ -1159,8 +1162,6 @@ func (s *store) startUsingGraphDriver() error {
 		s.layerStoreUseGetters = nil
 		s.graphLockLastWrite = lastWrite
 	}
-
-	succeeded = true
 	return nil
 }
 
@@ -3914,6 +3915,10 @@ func (s *store) Shutdown(force bool) ([]string, error) {
 	}
 	s.splitFDStreamLock.Unlock()
 
+	if !force {
+		return s.shutdownWithoutForce()
+	}
+
 	if err := s.startUsingGraphDriver(); err != nil {
 		return mounted, err
 	}
@@ -3969,6 +3974,57 @@ func (s *store) Shutdown(force bool) ([]string, error) {
 		}
 	}
 	return mounted, err
+}
+
+// shutdownWithoutForce is Shutdown(false). It never waits for a lock: a writer can hold the layer store's lock for a
+// long time (saving a new layer), and users of the store hold graphLock while they wait for it. It reports the
+// mounted layers from mountpoints.json, and cleans up the graph driver only if graphLock and the layer store's lock
+// are both free; if not, the store is in use, and a later Shutdown cleans up.
+func (s *store) shutdownWithoutForce() ([]string, error) {
+	rundir := filepath.Join(s.runRoot, s.graphDriverName+"-layers")
+	mounted, err := readMountedLayers(rundir)
+	if err != nil {
+		return mounted, err
+	}
+	if len(mounted) > 0 {
+		return mounted, fmt.Errorf("a layer is mounted: %w", ErrLayerUsedByContainer)
+	}
+
+	if s.graphLock.TryLock() != nil {
+		return mounted, nil
+	}
+	defer s.graphLock.Unlock()
+	if err := s.reloadGraphDriverLocked(); err != nil {
+		return mounted, err
+	}
+	layerdir := filepath.Join(s.graphRoot, s.graphDriverName+"-layers")
+	if err := os.MkdirAll(layerdir, 0o700); err != nil {
+		return mounted, err
+	}
+	// The layer store locks this file first, also when it has a second one in the image store.
+	layersLock, err := lockfile.GetLockFile(filepath.Join(layerdir, "layers.lock"))
+	if err != nil {
+		return mounted, err
+	}
+	if layersLock.TryLock() != nil {
+		return mounted, nil
+	}
+	defer layersLock.Unlock()
+
+	// Mounting and unmounting need these locks, so the counts are current now.
+	mounted, err = readMountedLayers(rundir)
+	if err != nil {
+		return mounted, err
+	}
+	if len(mounted) > 0 {
+		return mounted, fmt.Errorf("a layer is mounted: %w", ErrLayerUsedByContainer)
+	}
+	// We don’t retain the lastWrite value, and treat this update as if someone else did the .Cleanup(),
+	// so that we reload after a .Shutdown() the same way other processes would.
+	if _, err := s.graphLock.RecordWrite(); err != nil {
+		return mounted, fmt.Errorf("graphLock.RecordWrite failed: %w", err)
+	}
+	return mounted, s.graphDriver.Cleanup()
 }
 
 // Convert a BigData key name into an acceptable file name.

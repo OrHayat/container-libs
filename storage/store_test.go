@@ -4,11 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.podman.io/storage/pkg/idtools"
+	"go.podman.io/storage/pkg/lockfile"
 	"go.podman.io/storage/pkg/reexec"
 )
 
@@ -628,4 +630,67 @@ func TestStoreDelete(t *testing.T) {
 	require.Nil(t, err)
 
 	store.Free()
+}
+
+// TestShutdownWithoutForceDoesNotWait checks that Shutdown(false) never waits for the store's locks, and still reports
+// mounted layers while they are held.
+func TestShutdownWithoutForceDoesNotWait(t *testing.T) {
+	reexec.Init()
+
+	store := newTestStore(t, StoreOptions{})
+	t.Cleanup(func() { _, _ = store.Shutdown(true) })
+	layer, err := store.CreateLayer("", "", nil, "", false, nil)
+	require.NoError(t, err)
+
+	lockPath := func(elem ...string) *lockfile.LockFile {
+		lock, err := lockfile.GetLockFile(filepath.Join(elem...))
+		require.NoError(t, err)
+		return lock
+	}
+	layersDir := store.GraphDriverName() + "-layers"
+	// Saving a layer holds the layer store's lock and the mount lock; mounting holds graphLock while it waits for them.
+	saving := []*lockfile.LockFile{
+		lockPath(store.GraphRoot(), layersDir, "layers.lock"),
+		lockPath(store.RunRoot(), layersDir, "mountpoints.lock"),
+	}
+	mounting := []*lockfile.LockFile{lockPath(store.GraphRoot(), "storage.lock")}
+
+	shutdownHolding := func(locks []*lockfile.LockFile) ([]string, error) {
+		for _, lock := range locks {
+			lock.Lock()
+			defer lock.Unlock()
+		}
+		type result struct {
+			mounted []string
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			mounted, err := store.Shutdown(false)
+			done <- result{mounted, err}
+		}()
+		select {
+		case r := <-done:
+			return r.mounted, r.err
+		case <-time.After(10 * time.Second):
+			t.Fatal("Shutdown(false) waited for a lock")
+			return nil, nil
+		}
+	}
+
+	_, err = store.Mount(layer.ID, "")
+	require.NoError(t, err)
+	for _, locks := range [][]*lockfile.LockFile{saving, mounting, nil} {
+		mounted, err := shutdownHolding(locks)
+		require.ErrorIs(t, err, ErrLayerUsedByContainer)
+		require.Equal(t, []string{layer.ID}, mounted)
+	}
+
+	_, err = store.Unmount(layer.ID, false)
+	require.NoError(t, err)
+	for _, locks := range [][]*lockfile.LockFile{saving, mounting, nil} {
+		mounted, err := shutdownHolding(locks)
+		require.NoError(t, err)
+		require.Empty(t, mounted)
+	}
 }

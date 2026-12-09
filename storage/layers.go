@@ -1145,6 +1145,32 @@ func (r *layerStore) loadMounts() error {
 	return nil
 }
 
+// readMountedLayers returns the IDs of the layers that mountpoints.json in rundir, the layer store's run directory,
+// lists as mounted. It takes no lock: the file is only ever replaced by a rename, so it is always complete, but it is
+// current only while the caller holds the layer store's lock.
+func readMountedLayers(rundir string) ([]string, error) {
+	mounted := []string{}
+	data, err := os.ReadFile(filepath.Join(rundir, "mountpoints.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return mounted, nil
+		}
+		return mounted, err
+	}
+	layerMounts := []layerMountPoint{}
+	if len(data) != 0 {
+		if err := json.Unmarshal(data, &layerMounts); err != nil {
+			return mounted, err
+		}
+	}
+	for _, mount := range layerMounts {
+		if mount.MountPoint != "" && mount.MountCount > 0 {
+			mounted = append(mounted, mount.ID)
+		}
+	}
+	return mounted, nil
+}
+
 // save saves the contents of the store to disk.
 // If needsSyncfs is true, all pending writes are flushed to disk before
 // saving the layer metadata.  Set it to false for metadata-only changes
